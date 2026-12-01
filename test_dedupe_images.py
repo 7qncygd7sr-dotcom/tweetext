@@ -139,6 +139,42 @@ class GroupingTests(unittest.TestCase):
         groups = d.find_groups([small_file, big_file], threshold=0)
         self.assertEqual(groups[0][0].path.name, "b.png")
 
+    def test_fast_grouping_matches_brute_force(self):
+        # The chunked lookup must find exactly the same groups as comparing every pair.
+        import random
+
+        def brute_force(images, threshold):
+            parent = list(range(len(images)))
+
+            def root(i):
+                while parent[i] != i:
+                    i = parent[i]
+                return i
+
+            for i in range(len(images)):
+                for j in range(i + 1, len(images)):
+                    if d.hamming(images[i].dhash, images[j].dhash) <= threshold:
+                        parent[root(i)] = root(j)
+            buckets = {}
+            for i in range(len(images)):
+                buckets.setdefault(root(i), set()).add(i)
+            return sorted(sorted(g) for g in buckets.values() if len(g) > 1)
+
+        rng = random.Random(1234)
+        for trial in range(20):
+            seeds = [rng.getrandbits(64) for _ in range(15)]
+            hashes = []
+            for h in seeds:
+                hashes.append(h)
+                for _ in range(rng.randrange(3)):  # nearby hashes, 1-2 bits away
+                    hashes.append(h ^ (1 << rng.randrange(64)))
+            images = [info(f"{i}.png", dhash=h) for i, h in enumerate(hashes)]
+            for threshold in (0, 1, 3, 5, 10, 64):
+                with self.subTest(trial=trial, threshold=threshold):
+                    fast = sorted(sorted(int(img.path.stem) for img in g)
+                                  for g in d.find_groups(images, threshold))
+                    self.assertEqual(fast, brute_force(images, threshold))
+
     def test_report_labels_identical_and_similar_copies(self):
         keep = info("keep.png", dhash=0, sha="same")
         exact = info("exact.png", dhash=0, sha="same")

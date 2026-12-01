@@ -92,6 +92,37 @@ def best_first(img):
     return (-img.pixels, -img.size_bytes, str(img.path).lower())
 
 
+def candidate_pairs(images, threshold):
+    """Yield index pairs (i, j) that could be within `threshold` bits of each other.
+
+    Pigeonhole trick: split the 64 bits into threshold+1 chunks. Two hashes that
+    differ in at most `threshold` bits must match exactly on at least one chunk.
+    So we only need to compare images that share a chunk, not every pair.
+    Some pairs may be yielded more than once; the caller checks the real distance.
+    """
+    n = len(images)
+    if threshold >= 64:
+        # Too many bits to split: fall back to comparing every pair.
+        for i in range(n):
+            for j in range(i + 1, n):
+                yield i, j
+        return
+
+    chunks = threshold + 1
+    bounds = [round(64 * k / chunks) for k in range(chunks + 1)]
+    for c in range(chunks):
+        lo, hi = bounds[c], bounds[c + 1]
+        mask = (1 << (hi - lo)) - 1
+        buckets = {}
+        for idx, img in enumerate(images):
+            key = (img.dhash >> (64 - hi)) & mask
+            buckets.setdefault(key, []).append(idx)
+        for members in buckets.values():
+            for a in range(len(members)):
+                for b in range(a + 1, len(members)):
+                    yield members[a], members[b]
+
+
 def find_groups(images, threshold):
     """Group images whose dHash differs by at most `threshold` bits.
 
@@ -106,10 +137,9 @@ def find_groups(images, threshold):
             i = parent[i]
         return i
 
-    for i in range(len(images)):
-        for j in range(i + 1, len(images)):
-            if hamming(images[i].dhash, images[j].dhash) <= threshold:
-                parent[root(i)] = root(j)
+    for i, j in candidate_pairs(images, threshold):
+        if hamming(images[i].dhash, images[j].dhash) <= threshold:
+            parent[root(i)] = root(j)
 
     buckets = {}
     for i, img in enumerate(images):
