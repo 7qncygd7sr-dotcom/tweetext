@@ -29,6 +29,7 @@ from pathlib import Path
 from PIL import Image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
+DEFAULT_THRESHOLD = 5
 
 
 @dataclass
@@ -150,6 +151,12 @@ def move_extras(groups, folder, dest):
     return moved
 
 
+def collect_paths(folder, recursive):
+    """Image files directly in `folder`, or anywhere below it if recursive."""
+    candidates = folder.rglob("*") if recursive else folder.glob("*")
+    return sorted(p for p in candidates if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Find duplicate images in a folder. Report only, unless --move-to is given."
@@ -157,7 +164,7 @@ def main():
     parser.add_argument("folder", type=Path, help="folder to scan")
     parser.add_argument("-r", "--recursive", action="store_true", help="also scan sub-folders")
     parser.add_argument(
-        "--threshold", type=int, default=5,
+        "--threshold", type=int, default=DEFAULT_THRESHOLD,
         help="how different 'similar' images may be, 0-64 (0 = near-identical only; default 5)",
     )
     parser.add_argument(
@@ -178,8 +185,7 @@ def main():
         if dest == folder or folder in dest.parents:
             parser.error("--move-to must be outside the scanned folder")
 
-    paths = folder.rglob("*") if args.recursive else folder.glob("*")
-    paths = sorted(p for p in paths if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    paths = collect_paths(folder, args.recursive)
 
     print(f"Scanning {len(paths)} image file(s) in {folder} ...")
     images = [info for info in (read_image(p) for p in paths) if info is not None]
