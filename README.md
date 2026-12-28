@@ -110,3 +110,29 @@ For checking large numbers of tweets (> than 800) you'll need to use web proxies
 - Quality of the HTML files depends on how the Wayback Machine saved them. Some are better than others.
 - This tool is best for text. You might have some luck with photos. You cannot download videos.
 - Custom date range is not about when Tweets were made, but rather when they were _archived_. For example, a Tweet from 2011 may have been archived today.
+
+## Duplicate image finder (`dedupe_images.py`)
+
+Finds duplicate images in a folder: exact copies, and similar ones (resized, grayscale, or re-saved in another format).
+
+```
+pip3 install pillow
+
+python3 dedupe_images.py FOLDER                         # report only, changes nothing
+python3 dedupe_images.py FOLDER -r --move-to OUTFOLDER  # include sub-folders, move exact duplicates
+python3 dedupe_images.py FOLDER -r --move-to OUTFOLDER --include-similar  # also move similar images
+```
+
+- The largest copy of each group stays in place. The extra copies are **moved, never deleted**, and keep their sub-folder layout.
+- `--move-to` alone moves only byte-for-byte duplicates. Similar images are listed but stay in place unless you add `--include-similar`. Read the report first: the comparison is a judgement, not a proof.
+- Every image in a group is compared directly with the one marked KEEP. Photos whose EXIF capture times differ are never called similar.
+- **What it can still get wrong:** two shots with only a tiny difference (a blink, small text in a screenshot) can be listed as similar, mainly when the capture time is missing. Edited versions of a photo can be too.
+- HEIC and RAW files are not scanned, and related files (Live Photo videos, `.xmp`, `.aae`) are not moved along with a photo. Links are ignored.
+- `--threshold N` sets how different "similar" images may be (0-64, default 5). Use `0` to match only near-identical images.
+- `--move-to` must be outside the scanned folder.
+
+Run the tests with:
+
+```
+python3 -m unittest -v
+```
