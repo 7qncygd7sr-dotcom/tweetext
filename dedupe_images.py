@@ -4,10 +4,12 @@
 Two kinds of duplicates are detected:
   * exact   - the files are byte-for-byte identical
   * similar - the images look the same even if one was resized, re-saved,
-              or converted to another format (perceptual "difference hash")
+              or converted to another format
 
 By default nothing is changed: the script only prints the groups. Add
---move-to DIR to move the extra copies into DIR. The best copy of each group
+--move-to DIR to move the exact duplicates into DIR. "Similar" is a judgement,
+not a proof (two burst shots can look the same to it), so similar images are
+only moved if you also add --include-similar. The best copy of each group
 (largest resolution, then largest file) always stays where it is. Files are
 moved, never deleted.
 
@@ -15,7 +17,8 @@ Requires Pillow:  pip3 install pillow
 
 Examples:
   python3 dedupe_images.py ~/Pictures                      # report only
-  python3 dedupe_images.py ~/Pictures -r --move-to ~/dupes
+  python3 dedupe_images.py ~/Pictures -r --move-to ~/dupes  # move exact duplicates
+  python3 dedupe_images.py ~/Pictures -r --move-to ~/dupes --include-similar
   python3 dedupe_images.py ./downloads --threshold 0       # near-identical only
 """
 
@@ -24,12 +27,24 @@ import hashlib
 import shutil
 import sys
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageOps
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
 DEFAULT_THRESHOLD = 5
+
+# Second check for similar images: both are shrunk to THUMB_SIZE x THUMB_SIZE and
+# no single cell may differ by more than this (0-255). On generated images, re-saved
+# and resized copies stayed at 15 or below; a small moved subject gave 39 or more.
+THUMB_SIZE = 16
+MAX_CELL_DIFF = 24
+GRAY_SPREAD = 8  # channels this close together count as grayscale
+
+EXIF_IFD = 0x8769
+EXIF_DATETIME_ORIGINAL = 0x9003
+EXIF_SUBSEC_ORIGINAL = 0x9291
 
 
 @dataclass
@@ -40,10 +55,22 @@ class ImageInfo:
     height: int
     dhash: int
     sha256: str
+    thumb: Image.Image | None = None  # small RGB copy, None = not available
+    taken: tuple[str, str] | None = None  # EXIF capture time and sub-second part
 
     @property
     def pixels(self):
         return self.width * self.height
+
+    @cached_property
+    def thumb_gray(self):
+        return self.thumb.convert("L")
+
+    @cached_property
+    def is_gray(self):
+        r, g, b = self.thumb.split()
+        pairs = ((r, g), (g, b), (r, b))
+        return all(ImageChops.difference(x, y).getextrema()[1] <= GRAY_SPREAD for x, y in pairs)
 
 
 def sha256_of(path):
@@ -54,14 +81,19 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def difference_hash(img):
-    """64-bit dHash: for each pixel, is it brighter than its right-hand neighbour?"""
+def flatten(img):
+    """Put transparent areas on white so they don't turn black."""
     if img.mode in ("RGBA", "LA", "P"):
-        # Put transparent areas on white so they don't turn black.
         rgba = img.convert("RGBA")
         background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         background.alpha_composite(rgba)
         img = background
+    return img
+
+
+def difference_hash(img):
+    """64-bit dHash: for each pixel, is it brighter than its right-hand neighbour?"""
+    img = flatten(img)
     gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
     px = gray.tobytes()  # one byte per pixel, row by row
     bits = 0
@@ -72,15 +104,42 @@ def difference_hash(img):
     return bits
 
 
+def make_thumb(img):
+    return flatten(img).convert("RGB").resize((THUMB_SIZE, THUMB_SIZE), Image.Resampling.BOX)
+
+
+def capture_time(img):
+    """(date and time, sub-second) the camera recorded, or None."""
+    try:
+        exif = img.getexif().get_ifd(EXIF_IFD)
+        taken = str(exif.get(EXIF_DATETIME_ORIGINAL, "")).strip(" \0")
+        subsec = str(exif.get(EXIF_SUBSEC_ORIGINAL, "")).strip(" \0")
+    except Exception:  # damaged metadata must not hide a readable image
+        return None
+    return (taken, subsec) if taken else None
+
+
+def upright(img):
+    """Apply the EXIF rotation flag, so the image is compared the way it is displayed."""
+    try:
+        return ImageOps.exif_transpose(img)
+    except Exception:  # damaged metadata
+        return img
+
+
 def read_image(path):
     try:
         with Image.open(path) as img:
-            width, height = img.size
-            dhash = difference_hash(img)
+            taken = capture_time(img)
+            img.load()
+            shown = upright(img)
+            width, height = shown.size
+            dhash = difference_hash(shown)
+            thumb = make_thumb(shown)
     except Exception as exc:  # corrupt, truncated or unsupported file
         print(f"  skipped (cannot read): {path} ({exc})", file=sys.stderr)
         return None
-    return ImageInfo(path, path.stat().st_size, width, height, dhash, sha256_of(path))
+    return ImageInfo(path, path.stat().st_size, width, height, dhash, sha256_of(path), thumb, taken)
 
 
 def hamming(a, b):
@@ -120,42 +179,92 @@ def candidate_pairs(images, threshold):
         for members in buckets.values():
             for a in range(len(members)):
                 for b in range(a + 1, len(members)):
-                    yield members[a], members[b]
+                    # Equal hashes share every chunk: yield those pairs only once.
+                    if c == 0 or images[members[a]].dhash != images[members[b]].dhash:
+                        yield members[a], members[b]
+
+
+def thumbs_match(a, b):
+    """Compare actual brightness and colour, which dHash ignores.
+
+    dHash only records which neighbour is brighter, so all plain images share one
+    hash and a small moved subject does not change it.
+    """
+    if ImageChops.difference(a.thumb_gray, b.thumb_gray).getextrema()[1] > MAX_CELL_DIFF:
+        return False
+    if a.is_gray or b.is_gray:  # a grayscale copy of a colour photo still counts
+        return True
+    return max(hi for _, hi in ImageChops.difference(a.thumb, b.thumb).getextrema()) <= MAX_CELL_DIFF
+
+
+def taken_at_different_times(a, b):
+    """True if both files carry a capture time and the times differ (burst shots)."""
+    if a.taken is None or b.taken is None:
+        return False
+    if a.taken[0] != b.taken[0]:
+        return True
+    return bool(a.taken[1] and b.taken[1]) and a.taken[1] != b.taken[1]
+
+
+def is_similar(a, b, threshold):
+    if a.sha256 == b.sha256:
+        return True
+    if hamming(a.dhash, b.dhash) > threshold or taken_at_different_times(a, b):
+        return False
+    return a.thumb is None or b.thumb is None or thumbs_match(a, b)
 
 
 def find_groups(images, threshold):
-    """Group images whose dHash differs by at most `threshold` bits.
+    """Group each image with the best copy it directly matches.
 
-    Grouping is transitive (A~B and B~C puts A, B, C together), which is what
-    you want for chains of resized copies.
+    Every member matches the first image of its group, the one that is kept.
+    Grouping is deliberately not transitive: in a chain where A~B and B~C, A and C
+    can be clearly different pictures, and C must not count as a copy of A.
     """
-    parent = list(range(len(images)))
-
-    def root(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
+    images = sorted(images, key=best_first)
+    matches = [[] for _ in images]  # for each image, the later ones that match it
     for i, j in candidate_pairs(images, threshold):
-        if hamming(images[i].dhash, images[j].dhash) <= threshold:
-            parent[root(i)] = root(j)
+        if is_similar(images[i], images[j], threshold):
+            matches[i].append(j)
 
-    buckets = {}
-    for i, img in enumerate(images):
-        buckets.setdefault(root(i), []).append(img)
-    return [sorted(g, key=best_first) for g in buckets.values() if len(g) > 1]
+    grouped = [False] * len(images)
+    groups = []
+    for i, keep in enumerate(images):
+        if grouped[i]:
+            continue
+        group = [keep]
+        for j in sorted(set(matches[i])):
+            if not grouped[j]:
+                grouped[j] = True
+                group.append(images[j])
+        if len(group) > 1:
+            groups.append(group)
+    return groups
+
+
+def split_extras(group):
+    """Return (exact, similar) extras of a group, leaving out the keeper.
+
+    exact:   an identical file stays in the group.
+    similar: not identical to anything before it; moving it relies on the comparison.
+    """
+    seen = {group[0].sha256}
+    exact, similar = [], []
+    for img in group[1:]:
+        (exact if img.sha256 in seen else similar).append(img)
+        seen.add(img.sha256)
+    return exact, similar
 
 
 def report(groups, folder):
     extras = 0
     for number, group in enumerate(groups, 1):
-        keep = group[0]
+        exact, _ = split_extras(group)
         print(f"\nGroup {number}:")
         for index, img in enumerate(group):
             if index == 0:
                 tag = "KEEP"
-            elif img.sha256 == keep.sha256:
+            elif any(img is e for e in exact):
                 tag = "dupe (identical file)"
             else:
                 tag = "dupe (similar image)"
@@ -165,10 +274,11 @@ def report(groups, folder):
     return extras
 
 
-def move_extras(groups, folder, dest):
+def move_extras(groups, folder, dest, include_similar=False):
     moved = 0
     for group in groups:
-        for img in group[1:]:
+        exact, similar = split_extras(group)
+        for img in exact + (similar if include_similar else []):
             target = dest / img.path.relative_to(folder)
             target.parent.mkdir(parents=True, exist_ok=True)
             candidate = target
@@ -184,7 +294,9 @@ def move_extras(groups, folder, dest):
 def collect_paths(folder, recursive):
     """Image files directly in `folder`, or anywhere below it if recursive."""
     candidates = folder.rglob("*") if recursive else folder.glob("*")
-    return sorted(p for p in candidates if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    # A link is not a copy: keeping the link and moving the real file would break it.
+    return sorted(p for p in candidates if p.is_file() and not p.is_symlink()
+                  and p.suffix.lower() in IMAGE_EXTENSIONS)
 
 
 def main():
@@ -199,7 +311,11 @@ def main():
     )
     parser.add_argument(
         "--move-to", type=Path, metavar="DIR",
-        help="move the extra copies into DIR instead of only reporting them",
+        help="move exact duplicates into DIR instead of only reporting them",
+    )
+    parser.add_argument(
+        "--include-similar", action="store_true",
+        help="with --move-to: also move similar images; check the report first",
     )
     args = parser.parse_args()
 
@@ -208,6 +324,9 @@ def main():
         parser.error(f"not a folder: {folder}")
     if not 0 <= args.threshold <= 64:
         parser.error("--threshold must be between 0 and 64")
+
+    if args.include_similar and not args.move_to:
+        parser.error("--include-similar needs --move-to")
 
     dest = None
     if args.move_to:
@@ -230,11 +349,14 @@ def main():
     print(f"\n{len(groups)} group(s), {extras} extra {word}.")
 
     if dest is None:
-        print("Report only - nothing was moved. Add --move-to DIR to move the extra copies.")
+        print("Report only - nothing was moved. Add --move-to DIR to move exact duplicates.")
         return
 
-    moved = move_extras(groups, folder, dest)
+    moved = move_extras(groups, folder, dest, args.include_similar)
     print(f"Moved {moved} file(s) to {dest}. The KEEP copy of each group stayed in place.")
+    if extras > moved:
+        print(f"Left {extras - moved} similar image(s) in place. "
+              "If the report looks right, add --include-similar to move them too.")
 
 
 if __name__ == "__main__":
